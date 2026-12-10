@@ -3,6 +3,7 @@ using Dalamud.Plugin;
 using Dalamud.Plugin.Ipc;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
+using FFXIVClientStructs.FFXIV.Client.Graphics.Scene;
 using FFXIVClientStructs.FFXIV.Client.UI.Misc;
 using System.Numerics;
 
@@ -429,6 +430,11 @@ internal sealed unsafe class HoverPreviewService : IDisposable
             SetResult(PreviewStage.Failed, plan.Problem ?? "This animation can't be previewed.");
             return;
         }
+        if (TooManyBones(plan, key) is { } tooMany)
+        {
+            SetResult(PreviewStage.Failed, tooMany);
+            return;
+        }
         if (plan.Files.Count > 0)
         {
             // Into the collection Penumbra uses for the preview, which is yours.
@@ -451,6 +457,62 @@ internal sealed unsafe class HoverPreviewService : IDisposable
         pending = plan;
         pendingFrames = 0;
         SetResult(PreviewStage.Loading, "Loading the animation");
+    }
+
+    /// <summary>
+    /// Why the plan's paps can't play on the preview's skeleton, or null. The game writes each track
+    /// into the bone it names without checking the skeleton has it, so a pap that reaches past the
+    /// skeleton corrupts memory and crashes the game seconds later. Only paths the preview loads
+    /// count: its own race's, and c0101's where the mod has no own-race file in its place.
+    /// </summary>
+    private string? TooManyBones(PreviewPlan plan, string? key)
+    {
+        if (!BodySkeleton(out var race, out var bones)) return null;
+        const string fallback = "chara/human/c0101/";
+        var own = $"chara/human/c{race:D4}/";
+        var worstPath = "";
+        var worst = -1;
+        foreach (var (path, target) in plan.Files)
+        {
+            if (!path.EndsWith(".pap", StringComparison.OrdinalIgnoreCase) || !Path.IsPathRooted(target)) continue;
+            var loads = path.StartsWith(own, StringComparison.OrdinalIgnoreCase) ||
+                        (path.StartsWith(fallback, StringComparison.OrdinalIgnoreCase) &&
+                         !plan.Files.ContainsKey(own + path[fallback.Length..]));
+            if (!loads || PapBones.Highest(target) is not { } bone || bone < bones || bone <= worst) continue;
+            worst = bone;
+            worstPath = path;
+        }
+        if (worst < 0) return null;
+        log.Warning("Hover preview: {Key} not played. {Path} animates bone {Bone}, but the preview's skeleton has " +
+                    "{Bones} bones; the game would write past it and crash.", key ?? "", worstPath, worst, bones);
+        return $"This animation is made for a skeleton with {worst + 1} bones, and yours has {bones}. " +
+               "Playing it could crash your game, so it isn't previewed.";
+    }
+
+    /// <summary>The race and body bone count of the preview's character, or yours while it isn't drawn.</summary>
+    private bool BodySkeleton(out ushort race, out int bones)
+    {
+        if (BodySkeleton(view.Character, out race, out bones)) return true;
+        return objects.LocalPlayer is { } local && BodySkeleton((Character*)local.Address, out race, out bones);
+    }
+
+    private static bool BodySkeleton(Character* character, out ushort race, out int bones)
+    {
+        race = 0;
+        bones = 0;
+        if (character == null) return false;
+        var drawObject = character->GameObject.DrawObject;
+        if (drawObject == null ||
+            drawObject->GetObjectType() != FFXIVClientStructs.FFXIV.Client.Graphics.Scene.ObjectType.CharacterBase) return false;
+        var characterBase = (CharacterBase*)drawObject;
+        if (characterBase->GetModelType() != CharacterBase.ModelType.Human) return false;
+        var skeleton = characterBase->Skeleton;
+        if (skeleton == null || skeleton->PartialSkeletonCount < 1) return false;
+        var pose = skeleton->PartialSkeletons[0].GetHavokPose(0);
+        if (pose == null || pose->Skeleton == null) return false;
+        race = ((Human*)characterBase)->RaceSexId;
+        bones = pose->Skeleton->Bones.Length;
+        return race != 0 && bones > 0;
     }
 
     /// <summary>Nothing is hovered: stops the animation and takes its files out of your collection.</summary>
