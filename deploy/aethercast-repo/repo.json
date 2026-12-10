@@ -26,7 +26,7 @@
     "Author": "ShaalaXIV",
     "Name": "Synastry",
     "InternalName": "EmoteLink",
-    "AssemblyVersion": "1.0.102.0",
+    "AssemblyVersion": "1.0.103.0",
     "Description": "A Penumbra animation launcher for organizing, pairing, and synchronizing multi-actor animations.",
     "ApplicableVersion": "any",
     "DalamudApiLevel": 15,
@@ -41,10 +41,10 @@
     ],
     "IsHide": false,
     "IsTestingExclusive": false,
-    "DownloadLinkInstall": "https://github.com/ShaalaXIV/Synastry/releases/download/v1.0.102/Synastry-1.0.102.zip",
-    "DownloadLinkUpdate": "https://github.com/ShaalaXIV/Synastry/releases/download/v1.0.102/Synastry-1.0.102.zip",
-    "Changelog": "Hover over an animation to see yourself play it, in your own look and mods, without anything appearing in the world. Emotes you haven't unlocked now play through BypassEmote if you have it; the old carrier conversion is gone, and Settings > Locked emotes puts converted animations back. New experimental options: fit each role to the body playing it, meet your partner by bending knees and rising on toes, and Playing together: keep in step with the host without restarting, one shared pace with Finish, and toes that curl on deep strokes.",
-    "LastUpdate": "1796870954"
+    "DownloadLinkInstall": "https://github.com/ShaalaXIV/Synastry/releases/download/v1.0.103/Synastry-1.0.103.zip",
+    "DownloadLinkUpdate": "https://github.com/ShaalaXIV/Synastry/releases/download/v1.0.103/Synastry-1.0.103.zip",
+    "Changelog": "Fixes a game crash a few seconds after hovering some animations, like NFLB ones on a YAS body. Animations made for a bigger skeleton than yours now show a message on the preview instead of playing. 1.0.102 added hover previews, locked emotes through BypassEmote, and the experimental fit, meet and playing together options.",
+    "LastUpdate": "1796884872"
   },
   {
     "Author": "ShaalaXIV",
