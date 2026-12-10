@@ -258,6 +258,23 @@ public sealed class AnimationHub : Hub
     // A body profile is the member's measured shape (bone-to-skin distances, opening and shaft
     // sizes) as JSON the plugin defines. The relay only relays it within the room, in memory.
     private const int MaximumBodyProfileBytes = 32 * 1024;
+    private const int MaximumBypassStateBytes = 16 * 1024;
+
+    /// <summary>Passes what the caller's BypassEmote plays in Direct Play to the rest of their room, so
+    /// their own BypassEmote can draw it. Nothing is stored: someone joining later sees the next change.</summary>
+    public async Task ShareBypassState(string liveData)
+    {
+        if (liveData.Length is 0 or > MaximumBypassStateBytes)
+            throw new HubException("This BypassEmote state is empty or too large.");
+        var room = GetCurrentRoom();
+        BypassStateDto shared;
+        lock (room.Gate)
+        {
+            var member = room.Members[Context.ConnectionId];
+            shared = new BypassStateDto(member.ConnectionId, member.DisplayName, liveData);
+        }
+        await Clients.OthersInGroup(room.Code).SendAsync("BypassStateChanged", shared);
+    }
 
     public async Task SetBodyProfile(string profileJson)
     {
@@ -941,6 +958,7 @@ public sealed class AnimationHub : Hub
 }
 
 public sealed record BodyProfileDto(string ConnectionId, string DisplayName, string ProfileJson);
+public sealed record BypassStateDto(string ConnectionId, string DisplayName, string LiveData);
 public sealed record RoomStateDto(string RoomCode, IReadOnlyList<RoomMemberDto> Members);
 public sealed record RoomMemberDto(
     string ConnectionId,

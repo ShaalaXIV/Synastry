@@ -49,29 +49,6 @@ public sealed unsafe partial class Plugin : IDalamudPlugin
         CarrierPlayback Playback,
         long NextAttempt,
         long Deadline);
-    private static readonly HashSet<string> GroundLoopCommands = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "/playdead",
-        "/pushups",
-        "/situps",
-        "/slump",
-    };
-    private static readonly HashSet<string> PropLoopCommands = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "/sweep",
-        "/shakedrink",
-        "/bouquet",
-        "/tomescroll",
-        "/study",
-        "/gridaniangulp",
-        "/uldahngulp",
-        "/lominsangulp",
-        "/savortea",
-        "/pen",
-        "/carrybook",
-        "/conduct",
-        "/devourtaco",
-    };
     private sealed record ActiveDirectPlayback(nint ActorAddress, ushort OriginalBaseOverride);
     private sealed record PendingRemotePlayback(
         nint ActorAddress,
@@ -106,7 +83,7 @@ public sealed unsafe partial class Plugin : IDalamudPlugin
     private readonly AnimationIndexCache animationIndexCache;
     private readonly PenumbraService penumbra;
     private readonly InPlaceEmoteConverter inPlaceEmoteConverter;
-    private readonly VanillaEmoteRedirectService vanillaEmoteRedirect;
+    private readonly BypassEmoteService bypassEmote;
     private readonly MovementService movement;
     private readonly Align.HeelsOffset heels;
     private readonly AnimationPreloader preloader;
@@ -166,8 +143,6 @@ public sealed unsafe partial class Plugin : IDalamudPlugin
     partial void HandleFreeCamCommand(string arguments, ref bool handled);
     private readonly SettingsWindow settingsWindow;
     private readonly CustomCommandsWindow customCommandsWindow;
-    private readonly TypedEmoteChooserWindow typedEmoteChooserWindow;
-    private readonly NoireHook<AgentEmote.Delegates.ExecuteEmote>? agentExecuteEmoteHook;
     private readonly HashSet<string> registeredCustomCommands = new(StringComparer.OrdinalIgnoreCase);
     private bool waitingForAnimation;
     private long activationTime;
@@ -208,8 +183,6 @@ public sealed unsafe partial class Plugin : IDalamudPlugin
     private int movementFrames;
     private readonly ConcurrentQueue<PlaySignalDto> syncPlaySignals = new();
     private readonly ConcurrentQueue<LocalAnimationSignalDto> localAnimationSignals = new();
-    private readonly ConcurrentQueue<uint> typedEmoteRequests = new();
-    private readonly ConcurrentDictionary<uint, byte> queuedTypedEmoteRequests = new();
     private readonly List<PendingRemotePlayback> pendingRemotePlaybacks = [];
     private readonly List<ActiveRemotePlayback> activeRemotePlaybacks = [];
     private readonly HashSet<TemporaryAssignment> remoteAssignments = [];
@@ -340,7 +313,8 @@ public sealed unsafe partial class Plugin : IDalamudPlugin
             DataManager,
             Log,
             PluginInterface.ConfigDirectory.FullName);
-        vanillaEmoteRedirect = new VanillaEmoteRedirectService(DataManager, Log);
+        bypassEmote = new BypassEmoteService(PluginInterface, Log);
+        bypassEmote.LocalStateChanged += OnBypassStateChanged;
         penumbra.ModAdded += OnPenumbraModAdded;
         movement = new MovementService(Interop, Objects);
         poses = new PoseService(Objects);
@@ -379,6 +353,7 @@ public sealed unsafe partial class Plugin : IDalamudPlugin
         };
         contactMaps = new Ik.ContactMapResolver(DataManager, penumbra, hashes => sync.GetContactMapsAsync(hashes), Log);
         sync.BodyProfileChanged += shared => TakeSharedProfile(shared.DisplayName, shared.ProfileJson);
+        sync.BypassStateChanged += state => bypassStates.Enqueue(state);
         heels = new Align.HeelsOffset(Objects, command => Commands.ProcessCommand(command), IsSimpleHeelsLoadedCached, Log);
         preloader = new AnimationPreloader(PluginInterface, Objects, penumbra, sync, Log);
         sync.PlayReceived += signal => syncPlaySignals.Enqueue(signal);
@@ -402,33 +377,19 @@ public sealed unsafe partial class Plugin : IDalamudPlugin
         miniPlayerWindow = new MiniPlayerWindow(this);
         settingsWindow = new SettingsWindow(this);
         customCommandsWindow = new CustomCommandsWindow(this);
-        typedEmoteChooserWindow = new TypedEmoteChooserWindow(this);
         wizardWindow = new WizardWindow(this);
         BuildEmoteLookup();
-        try
-        {
-            agentExecuteEmoteHook = new NoireHook<AgentEmote.Delegates.ExecuteEmote>(
-                DetourAgentExecuteEmote,
-                true,
-                "Synastry typed emote interception");
-            Log.Information(
-                "Typed locked-emote interception initialized (enabled: {Enabled}).",
-                agentExecuteEmoteHook.IsEnabled);
-        }
-        catch (Exception exception)
-        {
-            Log.Warning(exception, "Typed locked-emote interception could not be initialized.");
-        }
         windows.AddWindow(mainWindow);
         windows.AddWindow(miniPlayerWindow);
         windows.AddWindow(settingsWindow);
         windows.AddWindow(customCommandsWindow);
-        windows.AddWindow(typedEmoteChooserWindow);
         windows.AddWindow(wizardWindow);
         InitializeFreeCam();
         InitializeBoneAlign();
+        InitializeTogether();
         InitializePlaces();
         InitializePrompts();
+        InitializeHoverPreview();
 
         if (!configuration.HasSeenHowTo)
         {
@@ -483,89 +444,6 @@ public sealed unsafe partial class Plugin : IDalamudPlugin
         else ToggleWindow();
     }
 
-    private void DetourAgentExecuteEmote(
-        AgentEmote* agent,
-        ushort emoteId,
-        EmoteController.PlayEmoteOption* playEmoteOption,
-        bool addToHistory,
-        bool liveUpdateHistory)
-    {
-        var hook = agentExecuteEmoteHook;
-        if (hook is null) return;
-        try
-        {
-            if (Objects.LocalPlayer is not null &&
-                emotePlaybackById.ContainsKey(emoteId) &&
-                !IsEmoteUnlocked(emoteId))
-            {
-                QueueTypedEmoteRequest(emoteId);
-                return;
-            }
-        }
-        catch (Exception exception)
-        {
-            Log.Warning(exception, "Could not inspect emote {EmoteId}; allowing the game to handle it normally.", emoteId);
-        }
-
-        hook.Original(agent, emoteId, playEmoteOption, addToHistory, liveUpdateHistory);
-    }
-
-    private void ProcessTypedEmoteRequest()
-    {
-        if (!typedEmoteRequests.TryDequeue(out var emoteId)) return;
-        queuedTypedEmoteRequests.TryRemove(emoteId, out _);
-        if (!emotePlaybackById.TryGetValue(emoteId, out var info)) return;
-
-        // The unlock state can change between the hook and the next framework update.
-        // If it did, send the command back through the normal game path.
-        if (IsEmoteUnlocked(emoteId))
-        {
-            ExecuteCommand(info.Command);
-            return;
-        }
-
-        ActivateVanillaEmoteRedirect(info);
-    }
-
-    private void QueueTypedEmoteRequest(uint emoteId)
-    {
-        if (queuedTypedEmoteRequests.TryAdd(emoteId, 0))
-            typedEmoteRequests.Enqueue(emoteId);
-    }
-
-    private List<TypedEmoteCandidate> GetTypedEmoteCandidates(uint emoteId)
-    {
-        var candidates = new List<TypedEmoteCandidate>();
-        foreach (var mod in Mods)
-        {
-            if (!modEmotes.TryGetValue(mod.Directory, out var emotes)) continue;
-            var emote = emotes.FirstOrDefault(candidate => candidate.Id == emoteId);
-            if (emote is not null)
-                candidates.Add(new TypedEmoteCandidate(mod.Directory, mod.Name, emote));
-        }
-        return candidates;
-    }
-
-    public void ActivateTypedEmote(TypedEmoteCandidate candidate)
-    {
-        if (!modsByDirectory.TryGetValue(candidate.Directory, out var mod) ||
-            !modEmotes.TryGetValue(candidate.Directory, out var emotes) ||
-            emotes.FirstOrDefault(emote => emote.Id == candidate.Emote.Id) is not { } currentEmote)
-        {
-            ReportPlaybackFailure(candidate.ModName, "This animation is no longer in the current Synastry index.");
-            return;
-        }
-
-        RememberTypedEmoteDefault(currentEmote.Id, mod.Directory);
-        PublishDetectedTriggerSelection(mod.Directory, $"emote:{currentEmote.Id}");
-        ActivateInternal(mod.Directory, mod.Name, null, requestedCommand: currentEmote.Command);
-    }
-
-    public void IgnoreTypedEmote(string command)
-    {
-        Status = $"Ignored locked emote {command}.";
-    }
-
     private void RememberTypedEmoteDefault(uint emoteId, string directory)
     {
         if (configuration.TypedEmoteDefaults.TryGetValue(emoteId, out var current) &&
@@ -601,7 +479,7 @@ public sealed unsafe partial class Plugin : IDalamudPlugin
         }
 
         var allMods = penumbra.GetMods()
-            .Where(mod => !vanillaEmoteRedirect.IsManagedMod(root, mod.Directory))
+            .Where(mod => !IsHelperMod(mod.Directory))
             .ToList();
         convertedMods.Clear();
         foreach (var mod in allMods)
@@ -908,7 +786,7 @@ public sealed unsafe partial class Plugin : IDalamudPlugin
 
     private void OnPenumbraModAdded(string directory)
     {
-        if (directory.Equals(VanillaEmoteRedirectService.ModDirectory, StringComparison.OrdinalIgnoreCase)) return;
+        if (IsHelperMod(directory)) return;
         if (string.IsNullOrWhiteSpace(directory) || !queuedAddedModDirectories.TryAdd(directory, 0)) return;
         addedModDirectories.Enqueue(directory);
     }
@@ -959,7 +837,7 @@ public sealed unsafe partial class Plugin : IDalamudPlugin
         {
             var root = penumbra.GetModRoot();
             if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root)) return;
-            var allMods = penumbra.GetMods().ToList();
+            var allMods = penumbra.GetMods().Where(mod => !IsHelperMod(mod.Directory)).ToList();
             var targets = allMods.Where(mod => requested.Contains(mod.Directory)).ToList();
             if (targets.Count == 0)
             {
@@ -1173,6 +1051,8 @@ public sealed unsafe partial class Plugin : IDalamudPlugin
 
     public bool IsModConverted(string directory) => convertedMods.Contains(directory);
     public int ConvertedAnimationCount => convertedMods.Count;
+    /// <summary>What the last "Restore the originals" couldn't put back, one line per mod.</summary>
+    public IReadOnlyList<string> RestoreProblems { get; private set; } = [];
 
     public void RestoreConvertedMod(string directory, string name)
     {
@@ -1211,6 +1091,7 @@ public sealed unsafe partial class Plugin : IDalamudPlugin
 
         var restored = 0;
         var failures = new List<string>();
+        RestoreProblems = failures;
         foreach (var mod in targets)
         {
             var result = inPlaceEmoteConverter.Restore(
@@ -1240,9 +1121,10 @@ public sealed unsafe partial class Plugin : IDalamudPlugin
             return;
         }
 
-        Status =
-            $"Restored {restored:N0} converted animation(s); {failures.Count:N0} could not be fully restored. " +
-            "Check /xllog for details.";
+        Status = failures.Count == 1
+            ? $"Restored {restored:N0} converted animation(s). Couldn't restore {failures[0]}"
+            : $"Restored {restored:N0} converted animation(s); {failures.Count:N0} couldn't be restored. " +
+              "Settings > Locked emotes says why.";
         Chat.PrintError($"[Synastry] {Status}");
         foreach (var failure in failures)
             Log.Warning("Bulk animation restore issue: {Failure}", failure);
@@ -1328,6 +1210,26 @@ public sealed unsafe partial class Plugin : IDalamudPlugin
     public bool BendHandsEnabled => configuration.BendHands;
     public bool BodySetupRunning => bodySetupRunning;
     internal Ik.BodyProfile? OwnBodyProfile => OwnBody();
+
+    public bool FitRolesEnabled => configuration.FitRoles;
+    public bool MeetPartnerEnabled => configuration.MeetPartner;
+    public float MeetToeCm => configuration.MeetToeCm;
+    public float MeetKneeCm => configuration.MeetKneeCm;
+    public Ik.MeetMover MeetMover => configuration.MeetMover;
+    public bool MeetLean => configuration.MeetLean;
+
+    public void SetFitOptions(bool roles, bool meet, float toeCm, float kneeCm, Ik.MeetMover mover, bool lean, bool save = true)
+    {
+        configuration.FitRoles = roles;
+        configuration.MeetPartner = meet;
+        configuration.MeetToeCm = Math.Clamp(toeCm, 0f, 10f);
+        configuration.MeetKneeCm = Math.Clamp(kneeCm, 0f, 30f);
+        configuration.MeetMover = mover;
+        configuration.MeetLean = lean;
+        if (save) configuration.Save(PluginInterface);
+    }
+
+    public void SaveFitOptions() => configuration.Save(PluginInterface);
 
     public void SetBendOptions(bool shaft, bool openings, bool hands)
     {
@@ -1472,9 +1374,10 @@ public sealed unsafe partial class Plugin : IDalamudPlugin
         var aim = OwnSharedAim();
         var speed = sharedOwnSpeed;
         var body = OwnBody();
-        var json = body is null && aim is null && speed is null
+        var shared = together.Own is { PaceId: 0, FinishId: 0 } ? null : together.Own;
+        var json = body is null && aim is null && speed is null && shared is null
             ? ""
-            : (body ?? new Ik.BodyProfile()).ForSharing(aim, speed).ToJson();
+            : (body ?? new Ik.BodyProfile()).ForSharing(aim, speed, shared).ToJson();
         if (json.Length > 0 || evenEmpty) _ = sync.SetBodyProfileAsync(json);
     }
 
@@ -1487,6 +1390,7 @@ public sealed unsafe partial class Plugin : IDalamudPlugin
         else sharedAims.TryRemove(name, out _);
         if (profile?.Speed is { } speed) sharedSpeeds[name] = speed;
         else sharedSpeeds.TryRemove(name, out _);
+        together.TakeShared(name, profile?.Together);
         if (profile is { IsMeasured: true }) sharedBodies[name] = profile;
         else sharedBodies.TryRemove(name, out _);
     }
@@ -1640,8 +1544,11 @@ public sealed unsafe partial class Plugin : IDalamudPlugin
     {
         if (contactIk is null) return;
         var aims = ContactAims(out var ownAim);
+        var fit = new Ik.FitSettings(configuration.FitRoles, configuration.MeetPartner, configuration.MeetToeCm,
+            configuration.MeetKneeCm, configuration.MeetMover, configuration.MeetLean);
+        var playing = TogetherOptions;
         var settings = new Ik.IkSettings(configuration.BendShaft, configuration.BendOpenings, configuration.BendHands,
-            aims, ownAim);
+            aims, ownAim, fit, Strokes: playing.SharePace || playing.Haptics, Toes: playing.Toes);
         if (Objects.LocalPlayer is not { } local || !settings.Any || !IsSynastryAnimationPlaying() || IsBoneAligning)
         {
             contactIk.Update([], settings);
@@ -1961,6 +1868,21 @@ public sealed unsafe partial class Plugin : IDalamudPlugin
 
     private Dalamud.Game.ClientState.Objects.Types.ICharacter? TestPartnerCharacter() =>
         testPartner.Active ? Objects.CreateObjectReference(testPartner.Address) as Dalamud.Game.ClientState.Objects.Types.ICharacter : null;
+
+    /// <summary>A test partner failure lets the partner go instead of failing every frame, which
+    /// stopped the rest of Synastry's frame and once ended in a game crash.</summary>
+    private void TickTestPartner()
+    {
+        try
+        {
+            testPartner.Tick();
+        }
+        catch (Exception exception)
+        {
+            Log.Error(exception, "Test partner failed; it was let go.");
+            try { testPartner.Release(); } catch { /* already gone */ }
+        }
+    }
 
     /// <summary>Measures the test partner once its models have loaded; forgotten when it's released.</summary>
     private void MeasureTestPartner()
@@ -3232,7 +3154,7 @@ public sealed unsafe partial class Plugin : IDalamudPlugin
         if (NowPlaying is { } chosen) NowPlaying = chosen with { Trigger = $"emote:{playback.EmoteId}" };
 
         // Preserve the game's normal networked emote path whenever the character owns it.
-        // Direct timeline playback is only the fallback that bypasses a locked emote.
+        // A locked emote goes to BypassEmote below.
         if (IsEmoteUnlocked(playback.EmoteId))
         {
             if (allowGroupPlay && PrepareForGroupPlay(directory, name, command, null, null)) return true;
@@ -3240,74 +3162,19 @@ public sealed unsafe partial class Plugin : IDalamudPlugin
             return true;
         }
 
-        var conversion = TryConvertLockedEmote(directory, name, command);
-        if (conversion.Success)
+        // An emote you haven't unlocked goes to BypassEmote, which resolves its files through Penumbra,
+        // so this mod's animation is the one that plays. Without BypassEmote it stays locked.
+        if (!bypassEmote.Ready)
         {
-            convertedMods.Add(directory);
-            if (conversion.ChangedFiles)
-            {
-                var reload = penumbra.Reload(directory, name);
-                if (!reload.Success)
-                {
-                    ReportPlaybackFailure(
-                        name,
-                        $"The files were converted, but Penumbra could not reload them: {reload.Error}. " +
-                        "Use Rediscover Mods in Penumbra, then try again.");
-                    return false;
-                }
-                var reactivation = penumbra.Activate(collection.Value.Id, directory, name, selections);
-                if (!reactivation.Success)
-                {
-                    ReportPlaybackFailure(
-                        name,
-                        $"Penumbra reloaded the conversion but would not reactivate it: {reactivation.Error}");
-                    return false;
-                }
-            }
-            var carrier = new CarrierPlayback(
-                conversion.CarrierEmoteId,
-                conversion.CarrierCommand,
-                name);
-            if (allowGroupPlay &&
-                PrepareForGroupPlay(directory, name, null, null, playback, carrier))
-                return true;
-            ScheduleCarrierPlayback(carrier, conversion.ChangedFiles ? 650 : 300);
-            if (sync.IsConnected && modCatalogKeys.TryGetValue(directory, out var convertedFingerprint) &&
-                convertedFingerprint.Length == 64)
-                pendingNearbyBroadcast = (convertedFingerprint, playback);
-            return true;
+            ReportPlaybackFailure(
+                name,
+                $"You haven't unlocked {EmoteDisplayName(playback.EmoteId, command)}. " +
+                "With BypassEmote (optional) you could play it anyway.");
+            return false;
         }
-
-        if (conversion.ChangedFiles)
-        {
-            convertedMods.Remove(directory);
-            var reload = penumbra.Reload(directory, name);
-            if (!reload.Success)
-            {
-                ReportPlaybackFailure(
-                    name,
-                    $"The obsolete carrier was restored, but Penumbra could not reload the mod: {reload.Error}. " +
-                    "Use Rediscover Mods in Penumbra, then try again.");
-                return false;
-            }
-            var reactivation = penumbra.Activate(collection.Value.Id, directory, name, selections);
-            if (!reactivation.Success)
-            {
-                ReportPlaybackFailure(
-                    name,
-                    $"Penumbra reloaded the restored mod but would not reactivate it: {reactivation.Error}");
-                return false;
-            }
-        }
-
-        ReportPlaybackNotice(
-            name,
-            $"Permanent carrier conversion was unavailable: {conversion.Message} " +
-            "Synastry is using the legacy direct-play fallback for this attempt.");
-        if (allowGroupPlay && PrepareForGroupPlay(directory, name, null, null, playback)) return true;
-        ScheduleDirectPlayback(name, Objects.LocalPlayer?.Address ?? 0, playback, 300);
-        if (sync.IsConnected && modCatalogKeys.TryGetValue(directory, out var fingerprint) && fingerprint.Length == 64)
-            pendingNearbyBroadcast = (fingerprint, playback);
+        var bypassCommand = BypassEmoteService.CommandFor(command);
+        if (allowGroupPlay && PrepareForGroupPlay(directory, name, bypassCommand, null, null)) return true;
+        ScheduleCommand(name, bypassCommand, 300);
         return true;
     }
 
@@ -3409,268 +3276,6 @@ public sealed unsafe partial class Plugin : IDalamudPlugin
         pendingCarrierPlayback = new PendingCarrierPlayback(playback, startAt, startAt + 600);
         pendingCommandTime = startAt;
         Status = $"Activated {playback.ModName}; starting its permanent carrier {playback.Command}.";
-    }
-
-    private void ActivateVanillaEmoteRedirect(EmotePlaybackInfo source)
-    {
-        var collection = penumbra.GetPlayerCollection();
-        if (collection is null)
-        {
-            ActivateLockedVanillaDirectFallback(
-                source,
-                "Penumbra has no collection assigned to your character.");
-            return;
-        }
-
-        ClearTemporaryAssignmentsInternal(false, false);
-        ClearRemotePlaybacksInCollection(collection.Value.Id);
-        var sourceCandidate = new EmoteConversionCandidate(
-            source.EmoteId,
-            source.Command,
-            source.Timelines.Select(timeline => new EmoteConversionTimeline(
-                timeline.Slot,
-                timeline.Key,
-                timeline.IsPersistentLoop)).ToList());
-        var carriers = BuildCarrierCandidates(source, true);
-        var build = vanillaEmoteRedirect.Build(penumbra.GetModRoot(), sourceCandidate, carriers);
-        if (!build.Success)
-        {
-            ActivateLockedVanillaDirectFallback(source, build.Message);
-            return;
-        }
-
-        var registeredBeforeBuild = penumbra.GetMods().Any(mod =>
-            mod.Directory.Equals(VanillaEmoteRedirectService.ModDirectory, StringComparison.OrdinalIgnoreCase));
-        if (!registeredBeforeBuild)
-        {
-            var added = penumbra.AddMod(VanillaEmoteRedirectService.ModDirectory);
-            if (!added.Success)
-            {
-                ActivateLockedVanillaDirectFallback(
-                    source,
-                    $"Penumbra could not register Synastry Redirect: {added.Error}");
-                return;
-            }
-        }
-
-        var registeredMod = penumbra.GetMods().FirstOrDefault(mod =>
-            mod.Directory.Equals(VanillaEmoteRedirectService.ModDirectory, StringComparison.OrdinalIgnoreCase));
-        if (string.IsNullOrWhiteSpace(registeredMod.Directory))
-        {
-            ActivateLockedVanillaDirectFallback(
-                source,
-                "Penumbra accepted the Synastry Redirect folder but did not register it as a valid mod.");
-            return;
-        }
-
-        var reload = penumbra.Reload(
-            registeredMod.Directory,
-            registeredMod.Name);
-        if (!reload.Success)
-        {
-            ActivateLockedVanillaDirectFallback(
-                source,
-                $"Penumbra could not reload Synastry Redirect: {reload.Error}");
-            return;
-        }
-
-        var selections = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
-        var redirectActivation = penumbra.Activate(
-            collection.Value.Id,
-            registeredMod.Directory,
-            registeredMod.Name,
-            selections,
-            10000);
-        if (!redirectActivation.Success)
-        {
-            ActivateLockedVanillaDirectFallback(
-                source,
-                $"Penumbra would not temporarily enable Synastry Redirect: {redirectActivation.Error}");
-            return;
-        }
-
-        configuration.ActiveAssignments.Add(new TemporaryAssignment(
-            collection.Value.Id,
-            registeredMod.Directory,
-            registeredMod.Name));
-        configuration.Save(PluginInterface);
-        waitingForAnimation = true;
-        activationTime = Environment.TickCount64;
-        movementTrackingStart = activationTime + 1200;
-        hasMovementSample = false;
-        movementFrames = 0;
-        ReportPlaybackNotice(
-            source.Command,
-            $"Synastry Redirect rebuilt the locked vanilla emote through {build.CarrierCommand}.");
-        ScheduleCarrierPlayback(
-            new CarrierPlayback(
-                build.CarrierEmoteId,
-                build.CarrierCommand,
-                $"locked {source.Command}"),
-            registeredBeforeBuild ? 650 : 900);
-    }
-
-    private void ActivateLockedVanillaDirectFallback(EmotePlaybackInfo source, string redirectFailure)
-    {
-        if (!TryCreatePlayback(source, out var playback) || Objects.LocalPlayer is not { } player)
-        {
-            ReportPlaybackFailure(
-                source.Command,
-                $"Synastry Redirect was unavailable: {redirectFailure} The native timeline could not be started.");
-            return;
-        }
-
-        ClearTemporaryAssignmentsInternal(false, false);
-        waitingForAnimation = true;
-        activationTime = Environment.TickCount64;
-        movementTrackingStart = activationTime + 1200;
-        hasMovementSample = false;
-        movementFrames = 0;
-        ReportPlaybackNotice(
-            source.Command,
-            $"Synastry Redirect was unavailable: {redirectFailure} " +
-            "Using local-only direct playback; other players will not see this fallback.");
-        ScheduleDirectPlayback($"locked {source.Command}", player.Address, playback, 50);
-    }
-
-    private InPlaceConversionResult TryConvertLockedEmote(
-        string directory,
-        string modName,
-        string command)
-    {
-        if (IsRefreshingMods)
-            return new InPlaceConversionResult(
-                false,
-                "The animation library is refreshing. Wait for it to finish and try again.");
-        if (!emotePlaybackByCommand.TryGetValue(command, out var source))
-            return new InPlaceConversionResult(false, $"Timeline information for {command} is unavailable.");
-        if (!modSyncKeys.TryGetValue(directory, out var originalSyncKey) ||
-            !modCatalogKeys.TryGetValue(directory, out var originalFingerprint))
-            return new InPlaceConversionResult(
-                false,
-                "The mod's original identity is not indexed yet. Refresh the library and try again.");
-
-        var sourceLoop = source.Timelines.Any(timeline => timeline.IsPersistentLoop);
-        var family = ClassifyCarrierFamily(command, source, sourceLoop);
-        var candidates = BuildCarrierCandidates(source, false);
-
-        if (candidates.Count == 0)
-        {
-            var reason = CarrierCatalog.MissingMessage(family, sourceLoop);
-            if (!inPlaceEmoteConverter.IsConverted(penumbra.GetModRoot(), directory))
-                return new InPlaceConversionResult(false, reason);
-        }
-
-        return inPlaceEmoteConverter.Convert(
-            penumbra.GetModRoot(),
-            directory,
-            modName,
-            originalSyncKey,
-            originalFingerprint,
-            source.EmoteId,
-            source.Command,
-            source.Timelines.Select(timeline => new EmoteConversionTimeline(
-                timeline.Slot,
-                timeline.Key,
-                timeline.IsPersistentLoop)).ToList(),
-            candidates);
-    }
-
-    private List<EmoteConversionCandidate> BuildCarrierCandidates(
-        EmotePlaybackInfo source,
-        bool standaloneVanillaRedirect)
-    {
-        var sourceLoop = source.Timelines.Any(timeline => timeline.IsPersistentLoop);
-        var family = ClassifyCarrierFamily(source.Command, source, sourceLoop);
-        // Emotes outside the curated families would otherwise have no carrier at all and fall
-        // back to local-only direct play. They use the same generic carriers as a locked vanilla emote.
-        var useGenericCarriers = standaloneVanillaRedirect || family == CarrierFamily.None;
-        var familyCount = CarrierCatalog.For(family, sourceLoop, false).Count;
-        var rankByCommand = CarrierCatalog.For(family, sourceLoop, useGenericCarriers)
-            .Select((carrier, rank) => (carrier.Command, rank))
-            .ToDictionary(item => item.Command, item => item.rank, StringComparer.OrdinalIgnoreCase);
-        var sourceSlots = source.Timelines.Select(timeline => timeline.Slot).ToHashSet();
-        var sourceHasIntro = HasIntroAnimation(source);
-        return emotePlaybackById.Values
-            .Where(candidate =>
-                candidate.EmoteId != source.EmoteId &&
-                rankByCommand.ContainsKey(candidate.Command) &&
-                IsEmoteUnlocked(candidate.EmoteId) &&
-                IsSafeCarrierEmote(candidate.EmoteId) &&
-                candidate.Timelines.Any(timeline => timeline.IsPersistentLoop) == sourceLoop &&
-                candidate.Timelines.Any(timeline => sourceSlots.Contains(timeline.Slot)))
-            // The source's own family first, then carriers without an intro of their own (it would
-            // play before a mod that has none), then the most commonly owned.
-            .OrderBy(candidate => rankByCommand[candidate.Command] >= familyCount)
-            .ThenBy(candidate => !sourceHasIntro && HasIntroAnimation(candidate))
-            .ThenBy(candidate => rankByCommand[candidate.Command])
-            .ThenByDescending(candidate =>
-                sourceSlots.SetEquals(candidate.Timelines.Select(timeline => timeline.Slot)))
-            .ThenBy(candidate => Math.Abs(candidate.Timelines.Count - source.Timelines.Count))
-            .ThenBy(candidate => candidate.EmoteId)
-            .Select(candidate => new EmoteConversionCandidate(
-                candidate.EmoteId,
-                candidate.Command,
-                candidate.Timelines.Select(timeline => new EmoteConversionTimeline(
-                    timeline.Slot,
-                    timeline.Key,
-                    timeline.IsPersistentLoop)).ToList()))
-            .ToList();
-    }
-
-    private readonly Dictionary<string, bool> introAnimationByKey = new(StringComparer.OrdinalIgnoreCase);
-
-    /// <summary>Whether the emote's intro timeline (slot 1) has a vanilla body animation.</summary>
-    private bool HasIntroAnimation(EmotePlaybackInfo info)
-    {
-        var intro = info.Timelines.FirstOrDefault(timeline => timeline.Slot == 1);
-        if (intro is null) return false;
-        if (!introAnimationByKey.TryGetValue(intro.Key, out var exists))
-        {
-            try { exists = DataManager.FileExists($"chara/human/c0101/animation/a0001/bt_common/{intro.Key}.pap"); }
-            catch { exists = false; }
-            introAnimationByKey[intro.Key] = exists;
-        }
-        return exists;
-    }
-
-    private static CarrierFamily ClassifyCarrierFamily(
-        string sourceCommand,
-        EmotePlaybackInfo source,
-        bool sourceLoop)
-    {
-        if (sourceCommand.Equals("/dote", StringComparison.OrdinalIgnoreCase))
-            return CarrierFamily.Dote;
-        if (!sourceLoop)
-            return CarrierFamily.OneShot;
-        if (source.Timelines.Any(timeline =>
-                timeline.Key.StartsWith("emote/dance", StringComparison.OrdinalIgnoreCase)) ||
-            sourceCommand.Equals("/songbird", StringComparison.OrdinalIgnoreCase))
-            return CarrierFamily.LoopingDance;
-        if (PropLoopCommands.Contains(sourceCommand))
-            return CarrierFamily.PropLoop;
-        if (!GroundLoopCommands.Contains(sourceCommand) &&
-            source.Timelines.Any(timeline =>
-                timeline.Key.StartsWith("emote/loop_emot", StringComparison.OrdinalIgnoreCase)))
-            return CarrierFamily.StandingLoop;
-        return CarrierFamily.None;
-    }
-
-    private static bool IsSafeCarrierEmote(uint emoteId)
-    {
-        var row = DataManager.GetExcelSheet<Lumina.Excel.Sheets.Emote>()?.GetRow(emoteId);
-        if (row is not { } emote ||
-            emote.EmoteCategory.RowId is not (1 or 2) ||
-            emote.EmoteMode.RowId is 1 or 2 ||
-            emote.DrawsWeapon ||
-            emote.RowId is 90 or 218 or 219 or 243 or 244 or 253)
-            return false;
-        foreach (var timelineReference in emote.ActionTimeline)
-        {
-            if (timelineReference.RowId == 0 || timelineReference.ValueNullable is not { } timeline) continue;
-            if (timeline.LoadType == 1 || timeline.ActionTimelineIDMode == 2) return false;
-        }
-        return true;
     }
 
     private IReadOnlyDictionary<string, List<string>> GetActivationSelections(string directory)
@@ -3996,6 +3601,12 @@ public sealed unsafe partial class Plugin : IDalamudPlugin
 
     private static void ExecuteCommand(string command)
     {
+        // BypassEmote's own command goes straight to it, never through the chat box.
+        if (BypassEmoteService.IsBypassCommand(command))
+        {
+            if (!Commands.ProcessCommand(command)) Log.Warning("BypassEmote didn't take {Command}.", command);
+            return;
+        }
         var ui = UIModule.Instance();
         if (ui is null) return;
         using var text = new Utf8String(command);
@@ -4157,7 +3768,10 @@ public sealed unsafe partial class Plugin : IDalamudPlugin
 
     /// <summary>The speed Synastry holds a character at: yours, or a room partner's that they shared.
     /// Called from the game's speed calculation.</summary>
-    private float? AnimationSpeedFor(nint address)
+    private float? AnimationSpeedFor(nint address) => together.SpeedFor(address, OwnSpeedFor(address));
+
+    /// <summary>The speed Synastry holds a character at before playing together has its say.</summary>
+    private float? OwnSpeedFor(nint address)
     {
         if (address == Objects.LocalPlayer?.Address) return GetAnimationSpeedHookOverride();
         return partnerSpeeds.TryGetValue(address, out var speed) ? speed : null;
@@ -4220,7 +3834,7 @@ public sealed unsafe partial class Plugin : IDalamudPlugin
             // Right away, rather than at the game's next speed calculation; only while they pose.
             var character = (Character*)player.Address;
             if (character->Mode is CharacterModes.EmoteLoop or CharacterModes.InPositionLoop)
-                ApplyAnimationSpeed(player.Address, speed);
+                ApplyAnimationSpeed(player.Address, together.SpeedFor(player.Address, speed) ?? speed);
         }
         // Someone who went back to normal speed (or left the room) is shown at normal speed again.
         foreach (var address in previous.Keys)
@@ -4454,7 +4068,7 @@ public sealed unsafe partial class Plugin : IDalamudPlugin
     {
         TickFreeCam((float)framework.UpdateDelta.TotalSeconds);
         TickAnimationLock((float)framework.UpdateDelta.TotalSeconds);
-        ProcessTypedEmoteRequest();
+        TickHoverPreview();
         ProcessAnimationSuggestionNotifications();
         UpdateLocalPresence();
         ProcessModRefresh();
@@ -4468,19 +4082,21 @@ public sealed unsafe partial class Plugin : IDalamudPlugin
         TickPlaces();
         TickBoneAlign();
         if (bodySyncPending) StartBodyProfileSync();
-        testPartner.Tick();
+        TickTestPartner();
         MeasureTestPartner();
         UpdateTestPartnerRoom();
         TrackBodies();
         UpdateContactIk();
         preloader.Tick();
         UpdateAnimationSpeed();
+        UpdateTogether();
         ProcessCompletedDownloads();
         ProcessAddedMod();
         ProcessFreeUseDirectives();
         ProcessWizardMessages();
         ProcessSyncPlaySignals();
         ProcessLocalAnimationSignals();
+        ProcessBypassStates();
         UpdateRemotePlaybacks();
         var animationStarted = false;
         // Standing up comes first, then lining up with the room host; either holds the start back.
@@ -5772,8 +5388,11 @@ public sealed unsafe partial class Plugin : IDalamudPlugin
         heels.Reset();
         LeaveTestPartnerRoom();
         testPartner.Dispose();
+        DisposeHoverPreview();
+        DisposeTogether();
         contactIk?.Dispose();
-        agentExecuteEmoteHook?.Dispose();
+        bypassEmote.LocalStateChanged -= OnBypassStateChanged;
+        bypassEmote.Dispose();
         Theme.Dispose();
         var refreshCancellation = modRefreshCancellation;
         modRefreshCancellation = null;
@@ -5829,7 +5448,6 @@ public sealed record NowPlayingInfo(
     string Animation,
     string Trigger = "",
     IReadOnlyDictionary<string, List<string>>? Selections = null);
-public sealed record TypedEmoteCandidate(string Directory, string ModName, EmoteTarget Emote);
 public sealed record AnimationCommandTarget(
     string ModDirectory,
     string ModName,

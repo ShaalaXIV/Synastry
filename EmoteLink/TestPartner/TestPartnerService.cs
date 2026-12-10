@@ -32,6 +32,7 @@ internal sealed unsafe class TestPartnerService : IDisposable
     private nint minion;
     private ushort minionIndex;
     private ulong minionId;
+    private uint minionEntityId;
     private Guid collection;
     private string folder = "";
     private int originalModel;
@@ -123,8 +124,7 @@ internal sealed unsafe class TestPartnerService : IDisposable
         if (!Active) return;
 
         var local = objects.LocalPlayer;
-        var companion = local is null ? null : ((Character*)local.Address)->ChildObject;
-        if (companion is null || (nint)companion != minion || companion->GetGameObjectId().ObjectId != (uint)minionId)
+        if (local is null || !MinionStillThere() || (nint)((Character*)local.Address)->ChildObject != minion)
         {
             Status = "Your test partner left (the minion was dismissed).";
             Cleanup(revert: false);
@@ -154,6 +154,7 @@ internal sealed unsafe class TestPartnerService : IDisposable
         minion = (nint)companion;
         minionIndex = companion->ObjectIndex;
         minionId = companion->GetGameObjectId().ObjectId;
+        minionEntityId = companion->GameObject.EntityId;
         folder = extracted;
         FileName = name;
         Name = $"{name} (test)"[..Math.Min(name.Length + 7, 32)];
@@ -263,7 +264,7 @@ internal sealed unsafe class TestPartnerService : IDisposable
     private void Cleanup(bool revert)
     {
         var name = Name;
-        if (revert && minion != 0)
+        if (revert && MinionStillThere())
         {
             if (Playing) ((Character*)minion)->Timeline.BaseOverride = originalBaseOverride;
             Playing = false;
@@ -296,6 +297,17 @@ internal sealed unsafe class TestPartnerService : IDisposable
         Name = "";
         FileName = "";
         if (name.Length > 0) Released?.Invoke(name);
+    }
+
+    /// <summary>
+    /// Whether the dressed minion is still in the game. Read from the object table, which the game
+    /// empties when the minion goes, and never through the minion itself: once it is dismissed its
+    /// memory is gone, and calling into it failed every frame until the game crashed.
+    /// </summary>
+    private bool MinionStillThere()
+    {
+        if (minion == 0 || objects[minionIndex] is not { } current || current.Address != minion) return false;
+        return ((Character*)minion)->GameObject.EntityId == minionEntityId;
     }
 
     public const string MissingCollection =

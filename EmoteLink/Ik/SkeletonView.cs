@@ -170,6 +170,75 @@ internal sealed unsafe class SkeletonView
         transform->Translation.Z += offset.Z;
     }
 
+    /// <summary>Moves a bone and everything under it by a model-space offset, keeping every turn. Used
+    /// only for the pelvis (<c>j_kosi</c>), so a body can rise or crouch to meet its partner; the legs are
+    /// then turned so the feet stay where they were.</summary>
+    public void MoveBy(string bone, Vector3 offset)
+    {
+        if (!bones.TryGetValue(bone, out var location) || offset.LengthSquared() < 1e-12f) return;
+        if (!float.IsFinite(offset.LengthSquared())) return;
+        var skeleton = character->Skeleton;
+        if (skeleton is null || location.Partial >= skeleton->PartialSkeletonCount) return;
+        var pose = skeleton->PartialSkeletons[location.Partial].GetHavokPose(0);
+        if (pose is null || pose->Skeleton is null || location.Index >= pose->Skeleton->Bones.Length) return;
+        var transform = pose->AccessBoneModelSpace(location.Index, hkaPose.PropagateOrNot.Propagate);
+        if (transform is null) return;
+        transform->Translation.X += offset.X;
+        transform->Translation.Y += offset.Y;
+        transform->Translation.Z += offset.Z;
+    }
+
+    /// <summary>
+    /// Gives each named bone the length (offset from its parent) this body's own skeleton has, keeping
+    /// the direction the animation turned it: a role made on another body then moves with this body's
+    /// limbs. The animation's lengths come from its translation tracks, the body's from the skeleton's
+    /// reference pose. Bones go parent first, so every child lands on its moved parent. Lengths that
+    /// already match within 2%, or differ by more than 25% (not a body difference), are left alone.
+    /// Returns how many bones changed.
+    /// </summary>
+    public int FitLengths(IReadOnlyList<string> names)
+    {
+        var skeleton = character->Skeleton;
+        if (skeleton is null) return 0;
+        var plans = new List<(nint Pose, int Index, int Parent, float Ratio)>();
+        foreach (var name in names)
+        {
+            if (!bones.TryGetValue(name, out var location) || location.Partial >= skeleton->PartialSkeletonCount) continue;
+            var pose = skeleton->PartialSkeletons[location.Partial].GetHavokPose(0);
+            if (pose is null || pose->Skeleton is null) continue;
+            var havok = pose->Skeleton;
+            if (location.Index >= havok->Bones.Length || location.Index >= havok->ReferencePose.Length ||
+                location.Index >= havok->ParentIndices.Length) continue;
+            var parent = havok->ParentIndices[location.Index];
+            if (parent < 0) continue;
+            var local = pose->GetSyncedPoseLocalSpace();
+            if (local is null || location.Index >= local->Length) continue;
+            var animated = local->Data[location.Index].Translation;
+            var reference = havok->ReferencePose[location.Index].Translation;
+            var animatedLength = MathF.Sqrt(animated.X * animated.X + animated.Y * animated.Y + animated.Z * animated.Z);
+            var referenceLength = MathF.Sqrt(reference.X * reference.X + reference.Y * reference.Y + reference.Z * reference.Z);
+            if (animatedLength < 1e-4f || referenceLength < 1e-4f) continue;
+            var ratio = referenceLength / animatedLength;
+            if (MathF.Abs(ratio - 1f) < 0.02f || ratio is < 0.75f or > 1.25f) continue;
+            plans.Add(((nint)pose, location.Index, parent, ratio));
+        }
+        foreach (var (address, index, parent, ratio) in plans)
+        {
+            var pose = (hkaPose*)address;
+            var parentTransform = pose->AccessBoneModelSpace(parent, hkaPose.PropagateOrNot.DontPropagate);
+            if (parentTransform is null) continue;
+            var parentX = parentTransform->Translation.X;
+            var parentY = parentTransform->Translation.Y;
+            var parentZ = parentTransform->Translation.Z;
+            var transform = pose->AccessBoneModelSpace(index, hkaPose.PropagateOrNot.Propagate);
+            if (transform is null) continue;
+            transform->Translation.X = parentX + (transform->Translation.X - parentX) * ratio;
+            transform->Translation.Y = parentY + (transform->Translation.Y - parentY) * ratio;
+            transform->Translation.Z = parentZ + (transform->Translation.Z - parentZ) * ratio;
+        }
+        return plans.Count;
+    }
+
     /// <summary>Moves a bone to a model-space position and draws it <paramref name="size"/> times the
     /// size the animation gave it (a body mod's own scaling included), keeping its turn. Used only for
     /// the part of a shaft hidden inside a partner, so it stays inside them; its children follow.</summary>

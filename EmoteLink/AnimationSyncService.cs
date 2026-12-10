@@ -35,6 +35,7 @@ public sealed class AnimationSyncService : IAsyncDisposable
     public event Action<OptionSelectionDto>? OptionSelectionChanged;
     public event Action<RoleLabelDto>? RoleLabelChanged;
     public event Action<BodyProfileDto>? BodyProfileChanged;
+    public event Action<BypassStateDto>? BypassStateChanged;
     public event Action<CommunityRoleLabelDto>? CommunityRoleLabelChanged;
     public event Action<AnimationSuggestionDeclinedDto>? AnimationSuggestionDeclined;
     public event Action<FreeUseDirectiveDto>? FreeUseDirected;
@@ -83,6 +84,7 @@ public sealed class AnimationSyncService : IAsyncDisposable
         hub.On<OptionSelectionDto>("OptionSelectionChanged", selection => OptionSelectionChanged?.Invoke(selection));
         hub.On<RoleLabelDto>("RoleLabelChanged", label => RoleLabelChanged?.Invoke(label));
         hub.On<BodyProfileDto>("BodyProfileChanged", profile => BodyProfileChanged?.Invoke(profile));
+        hub.On<BypassStateDto>("BypassStateChanged", state => BypassStateChanged?.Invoke(state));
         hub.On<CommunityRoleLabelDto>("CommunityRoleLabelChanged", label => CommunityRoleLabelChanged?.Invoke(label));
         hub.On<CommunityRoleLabelDto>("CommunityRoleLabelModerated", label => CommunityRoleLabelChanged?.Invoke(label));
         hub.On<int>("OnlineUserCountChanged", UpdateOnlineUserCount);
@@ -314,6 +316,15 @@ public sealed class AnimationSyncService : IAsyncDisposable
     {
         try { await RequireConnection().InvokeAsync("SetRoleLabel", modKey, group, option, label); }
         catch { /* Role labels are optional when connected to an older relay. */ }
+    }
+
+    /// <summary>Whether the relay passes BypassEmote states on; false once an older relay said no.</summary>
+    public bool RelaySupportsBypassState { get; private set; } = true;
+
+    public async Task ShareBypassStateAsync(string liveData)
+    {
+        try { await RequireConnection().InvokeAsync("ShareBypassState", liveData); }
+        catch (HubException exception) when (IsMissingHubMethod(exception)) { RelaySupportsBypassState = false; }
     }
 
     public async Task SetBodyProfileAsync(string profileJson)
@@ -895,6 +906,7 @@ public sealed record ModTransferSendResult(int PendingRecipients, int AlreadyRec
 public sealed record OptionSelectionDto(string MemberName, string ModKey, string Group, string Option);
 public sealed record ContactMapDto(string Hash, string MapJson);
 public sealed record BodyProfileDto(string ConnectionId, string DisplayName, string ProfileJson);
+public sealed record BypassStateDto(string ConnectionId, string DisplayName, string LiveData);
 public sealed record RoleLabelDto(string MemberName, string ModKey, string Group, string Option, string Label);
 /// <summary>A community tag. Revision counts moderator actions on it; 0 means players chose it.</summary>
 public sealed record CommunityRoleLabelDto(string Fingerprint, string Group, string Option, string Label, int Revision = 0);

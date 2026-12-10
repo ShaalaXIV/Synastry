@@ -1,6 +1,7 @@
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
 using EmoteLink.Library;
+using EmoteLink.Preview;
 
 namespace EmoteLink;
 
@@ -94,14 +95,12 @@ internal sealed class LibraryPanel(Plugin plugin, MainWindow window)
     public string Summary(ModBlock block)
     {
         var directory = block.Mod.Directory;
-        var converted = plugin.IsModConverted(directory);
         if (block.Lists.Count > 0)
         {
             var rows = block.Lists.Sum(list => list.Rows.Count);
             var animations = $"{rows:N0} animation{(rows == 1 ? "" : "s")}";
-            return (block.Lists.Count > 1 ? $"{block.Lists.Count} lists, {animations}" : animations) + (converted ? ", carrier" : "");
+            return block.Lists.Count > 1 ? $"{block.Lists.Count} lists, {animations}" : animations;
         }
-        if (converted) return "carrier";
         var emotes = plugin.GetDetectedEmotes(directory).Count;
         var poses = plugin.GetDetectedPoses(directory).Count;
         if (emotes > 0) return $"{emotes} emote{(emotes == 1 ? "" : "s")}";
@@ -355,7 +354,7 @@ internal sealed class LibraryPanel(Plugin plugin, MainWindow window)
         ImGui.PushStyleColor(ImGuiCol.Text, favorite ? Gold : Theme.Bone);
         ImGui.TextUnformatted(row.Name);
         ImGui.PopStyleColor();
-        DescriptionTooltip(row.Option.Description);
+        if (!PreviewShowing) DescriptionTooltip(row.Option.Description);
         if (row.Scene is { } scene)
         {
             ImGui.PushStyleColor(ImGuiCol.Text, Theme.Ash);
@@ -365,19 +364,80 @@ internal sealed class LibraryPanel(Plugin plugin, MainWindow window)
         }
         ImGui.PopTextWrapPos();
 
-        var activated = DrawTriggers(row, place, right);
+        var activated = DrawTriggers(row, place, right, out var hoveredTrigger);
         ImGui.EndGroup();
         ImGui.EndGroup();
         var height = ImGui.GetItemRectMax().Y - start.Y + pad.Y;
         cardHeights[(place, row.Id)] = (width, height);
+        PreviewOnHover(row, start, new Vector2(width, height), hoveredTrigger);
         ImGui.SetCursorScreenPos(new Vector2(start.X, start.Y + height));
         ImGui.Dummy(Vector2.Zero);
         ImGui.PopID();
         return activated;
     }
 
-    private bool DrawTriggers(LibraryRow row, Place place, float right)
+    /// <summary>A card under the mouse for a moment plays on the snapshot of you, beside the mouse:
+    /// the role chip under it, or the card's first role.</summary>
+    private void PreviewOnHover(LibraryRow row, Vector2 start, Vector2 size, LibraryTrigger? hovered)
     {
+        if (!plugin.HoverPreviewEnabled || row.Triggers.Count == 0 ||
+            !ImGui.IsWindowHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem) ||
+            !ImGui.IsMouseHoveringRect(start, start + size)) return;
+        var trigger = hovered ?? row.Triggers[0];
+        var key = $"{row.Id}\n{trigger.Trigger}";
+        plugin.HoverPreview.Hover(key, ImGui.GetMousePos(), () =>
+        {
+            var role = RoleOf(row, trigger);
+            var couple = row.Scene is not null || row.Triggers.Any(other => RoleOf(row, other) is not null);
+            return new PreviewRequest(key, row.Mod.Directory, row.Name, plugin.PreviewSelections(row),
+                new PreviewRole(role ?? trigger.Name, trigger.Trigger), couple);
+        });
+    }
+
+    /// <summary>A whole mod's role chip under the mouse plays that animation on the snapshot of you.</summary>
+    private void PreviewChip((string Directory, string Name) mod, in RoleChipText chip, string trigger)
+    {
+        if (!plugin.HoverPreviewEnabled) return;
+        var (directory, title, role, animation) = (mod.Directory, mod.Name, chip.Role, chip.AnimationName);
+        var key = $"{directory}\n{trigger}";
+        plugin.HoverPreview.Hover(key, ImGui.GetMousePos(), () => new PreviewRequest(key, directory, title,
+            plugin.PreviewSelections(directory), new PreviewRole(role, trigger),
+            !role.Equals(animation, StringComparison.Ordinal)));
+    }
+
+    /// <summary>The row of a mod that plays without option cards: it plays the mod's first animation,
+    /// as its first role chip would. Mods with option cards preview from their cards.</summary>
+    public void PreviewModRow((string Directory, string Name) mod)
+    {
+        if (!plugin.HoverPreviewEnabled || plugin.LibraryOf(mod.Directory) is { UsesRows: true }) return;
+        var key = $"{mod.Directory}\n$row";
+        plugin.HoverPreview.Hover(key, ImGui.GetMousePos(), () =>
+        {
+            plugin.EnsureDetectedEmotes(mod.Directory, mod.Name);
+            RoleChipText chip;
+            string trigger;
+            if (plugin.GetDetectedPoses(mod.Directory) is [var pose, ..])
+            {
+                chip = WholeModChip(mod.Directory, "$detected-pose", $"{pose.Kind}:{pose.Index}", MainWindow.PoseDisplayName(pose));
+                trigger = $"pose:{pose.Kind}:{pose.Index}";
+            }
+            else if (plugin.GetDetectedEmotes(mod.Directory) is [var emote, ..])
+            {
+                chip = WholeModChip(mod.Directory, "$detected-emote", emote.Id.ToString(), emote.Name);
+                trigger = $"emote:{emote.Id}";
+            }
+            else return null;
+            return new PreviewRequest(key, mod.Directory, mod.Name, plugin.PreviewSelections(mod.Directory),
+                new PreviewRole(chip.Role, trigger), !chip.Role.Equals(chip.AnimationName, StringComparison.Ordinal));
+        });
+    }
+
+    /// <summary>While the preview card is up it says what a tooltip would, so tooltips step aside.</summary>
+    private bool PreviewShowing => plugin.HoverPreviewEnabled && plugin.HoverPreview.ShowCard;
+
+    private bool DrawTriggers(LibraryRow row, Place place, float right, out LibraryTrigger? hovered)
+    {
+        hovered = null;
         var suggestionMode = place == Place.Suggestion;
         var directory = row.Mod.Directory;
         var flow = new Flow(right);
@@ -389,7 +449,15 @@ internal sealed class LibraryPanel(Plugin plugin, MainWindow window)
             var key = ReadyKey(row, trigger.Trigger);
             var chip = new RoleChipText(directory, trigger.NoteGroup, trigger.NoteOption, trigger.Name, role ?? trigger.Name,
                 role is null ? trigger.Name : $"{role} · {trigger.Name}", PickedBy(row, trigger), key);
-            var chosen = RoleChip(chip, suggestionMode, true, ref flow, out var solo);
+            // An emote you haven't unlocked plays through BypassEmote when it's there, and stays locked
+            // when it isn't.
+            var locked = plugin.LockedEmoteOf(trigger.Trigger);
+            var viaBypass = locked is not null && plugin.BypassEmoteMode != BypassMode.Missing;
+            if (locked is not null && !viaBypass) ImGui.BeginDisabled();
+            var chosen = RoleChip(chip, suggestionMode, true, ref flow, out var solo, out var chipHovered);
+            if (locked is not null && !viaBypass) ImGui.EndDisabled();
+            if (chipHovered) hovered = trigger;
+            if (locked is not null) LockedTag(locked, viaBypass, ref flow);
             if (chosen)
             {
                 plugin.SelectForPlay(row);
@@ -404,6 +472,19 @@ internal sealed class LibraryPanel(Plugin plugin, MainWindow window)
             ImGui.PopID();
         }
         return activated;
+    }
+
+    /// <summary>"via BypassEmote" or "locked" after a chip whose emote you haven't unlocked.</summary>
+    private static void LockedTag(string emote, bool viaBypass, ref Flow flow)
+    {
+        var text = viaBypass ? "via BypassEmote" : "locked";
+        flow.Place(ImGui.CalcTextSize(text).X);
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextColored(viaBypass ? Theme.AzureText : Theme.Faint, text);
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip(viaBypass
+                ? $"You haven't unlocked {emote}. Play sends it to BypassEmote, with this mod's animation."
+                : $"You haven't unlocked {emote}. With BypassEmote (optional) you could play it anyway.");
     }
 
     /// <summary>A trigger's role in this row: the tag given here, else the role its name states, else the
@@ -529,7 +610,8 @@ internal sealed class LibraryPanel(Plugin plugin, MainWindow window)
         {
             ImGui.PushID($"pose-{pose.Kind}-{pose.Index}");
             var chip = WholeModChip(mod.Directory, "$detected-pose", $"{pose.Kind}:{pose.Index}", MainWindow.PoseDisplayName(pose));
-            var chosen = RoleChip(chip, suggestionMode, false, ref flow, out var solo);
+            var chosen = RoleChip(chip, suggestionMode, false, ref flow, out var solo, out var chipHovered);
+            if (chipHovered) PreviewChip(mod, chip, $"pose:{pose.Kind}:{pose.Index}");
             if ((chosen || solo) && row is not null) plugin.RememberRecent(row);
             if (chosen && (suggestionMode || window.GuideAllowsPick(mod.Directory, chip.AnimationName)))
             {
@@ -545,7 +627,8 @@ internal sealed class LibraryPanel(Plugin plugin, MainWindow window)
         {
             ImGui.PushID($"emote-{emote.Id}");
             var chip = WholeModChip(mod.Directory, "$detected-emote", emote.Id.ToString(), emote.Name);
-            var chosen = RoleChip(chip, suggestionMode, false, ref flow, out var solo);
+            var chosen = RoleChip(chip, suggestionMode, false, ref flow, out var solo, out var chipHovered);
+            if (chipHovered) PreviewChip(mod, chip, $"emote:{emote.Id}");
             if ((chosen || solo) && row is not null) plugin.RememberRecent(row);
             if (chosen && (suggestionMode || window.GuideAllowsPick(mod.Directory, chip.AnimationName)))
             {
@@ -599,7 +682,7 @@ internal sealed class LibraryPanel(Plugin plugin, MainWindow window)
 
     /// <summary>A role chip. Its right-click menu renames the role, reports a bad shared name and,
     /// in a room, plays it just for this player.</summary>
-    private bool RoleChip(in RoleChipText chip, bool suggestionMode, bool compact, ref Flow flow, out bool solo)
+    private bool RoleChip(in RoleChipText chip, bool suggestionMode, bool compact, ref Flow flow, out bool solo, out bool hovered)
     {
         solo = false;
         var (directory, group, option, animationName, role, _, pickedBy, _) = chip;
@@ -621,7 +704,8 @@ internal sealed class LibraryPanel(Plugin plugin, MainWindow window)
                    (showSolo ? ImGui.CalcTextSize("Solo").X + 16f * Theme.Scale : 0f));
         var clicked = Theme.Chip($"{label}##chip", state, compact);
         var chipHeight = ImGui.GetItemRectSize().Y;
-        if (ImGui.IsItemHovered())
+        hovered = ImGui.IsItemHovered();
+        if (hovered && !PreviewShowing)
         {
             var action = suggestionMode ? $"Ready as {role}" : inRoom ? $"Get ready as {role}" : $"Play {animationName}";
             var who = pickedBy is not null ? $"\n{pickedBy} picked this role." : "";

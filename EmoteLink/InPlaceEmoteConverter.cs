@@ -1,5 +1,6 @@
 using Dalamud.Plugin.Services;
 using NoireLib.Animations.PapFormat;
+using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -238,7 +239,7 @@ internal sealed class InPlaceEmoteConverter
 
         var backupDirectory = SafeBackupDirectory(marker.BackupId);
         if (backupDirectory is null || !Directory.Exists(backupDirectory))
-            return Fail("The conversion backup is missing, so Synastry will not overwrite the mod.");
+            return RestoreFromDownload(modRoot!, modPath, directory, modName, marker);
 
         try
         {
@@ -258,6 +259,98 @@ internal sealed class InPlaceEmoteConverter
         {
             log.Error(exception, "Could not restore the original files for {ModName}.", modName);
             return Fail($"The original files could not be restored: {exception.GetBaseException().Message}");
+        }
+    }
+
+    /// <summary>
+    /// When Synastry's backup is gone, puts the creator's files back from their original download: a .pmp
+    /// or .zip with the mod's name, beside it in Penumbra's folder. Only when every file in it is, byte for
+    /// byte, the one Synastry replaced, and the mod still holds exactly what Synastry wrote.
+    /// </summary>
+    private InPlaceConversionResult RestoreFromDownload(string modRoot, string modPath, string directory,
+        string modName, ConversionMarker marker)
+    {
+        if (marker.Files.Count > 0 && marker.Files.All(file =>
+                TryResolveInside(modPath, file.Path, out var path) && File.Exists(path) &&
+                HashFile(path).Equals(file.BeforeSha256, StringComparison.OrdinalIgnoreCase)))
+        {
+            File.Delete(Path.Combine(modPath, MarkerFileName));
+            return new InPlaceConversionResult(true, $"{modName} already has the creator's files.");
+        }
+        if (!MarkerFilesMatch(modPath, marker))
+            return Fail("Its files changed after the conversion and Synastry's backup is gone, so Synastry " +
+                        "won't overwrite them. Reinstall it from the creator's download.");
+
+        foreach (var archive in DownloadsFor(modRoot, directory))
+        {
+            if (ReadOriginals(archive, marker) is not { } originals) continue;
+            try
+            {
+                foreach (var (relative, bytes) in originals)
+                {
+                    if (!TryResolveInside(modPath, relative, out var destination))
+                        throw new InvalidDataException($"'{relative}' is outside the mod.");
+                    WriteAtomically(destination, bytes);
+                }
+                File.Delete(Path.Combine(modPath, MarkerFileName));
+                log.Information("Restored {ModName} from its download {Archive}.", modName, archive);
+                return new InPlaceConversionResult(true,
+                    $"Restored the original files for {modName} from {Path.GetFileName(archive)}.", ChangedFiles: true);
+            }
+            catch (Exception exception)
+            {
+                log.Error(exception, "Could not restore {ModName} from {Archive}.", modName, archive);
+                return Fail($"The original files could not be restored: {exception.GetBaseException().Message}", true);
+            }
+        }
+        return Fail("Synastry's backup of it is gone and its download isn't beside it in Penumbra's folder. " +
+                    "Reinstall it from the creator's download.");
+    }
+
+    private static IEnumerable<string> DownloadsFor(string modRoot, string directory)
+    {
+        try
+        {
+            return Directory.EnumerateFiles(modRoot)
+                .Where(path => Path.GetExtension(path).ToLowerInvariant() is ".pmp" or ".zip" &&
+                               Path.GetFileNameWithoutExtension(path).Equals(directory, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+        }
+        catch
+        {
+            return [];
+        }
+    }
+
+    /// <summary>The files a conversion replaced, read from a download, or null unless every one of them is
+    /// there with the same bytes.</summary>
+    private List<(string Path, byte[] Bytes)>? ReadOriginals(string archive, ConversionMarker marker)
+    {
+        try
+        {
+            using var zip = ZipFile.OpenRead(archive);
+            var entries = new Dictionary<string, ZipArchiveEntry>(StringComparer.OrdinalIgnoreCase);
+            foreach (var entry in zip.Entries)
+                entries.TryAdd(entry.FullName.Replace('\\', '/').TrimStart('/'), entry);
+            var originals = new List<(string, byte[])>(marker.Files.Count);
+            foreach (var file in marker.Files)
+            {
+                if (!entries.TryGetValue(file.Path.Replace('\\', '/').TrimStart('/'), out var entry) ||
+                    entry.Length > 256L * 1024 * 1024)
+                    return null;
+                using var stream = entry.Open();
+                using var memory = new MemoryStream((int)entry.Length);
+                stream.CopyTo(memory);
+                var bytes = memory.ToArray();
+                if (!HashBytes(bytes).Equals(file.BeforeSha256, StringComparison.OrdinalIgnoreCase)) return null;
+                originals.Add((file.Path, bytes));
+            }
+            return originals;
+        }
+        catch (Exception exception)
+        {
+            log.Warning(exception, "Could not read {Archive} while looking for original files.", archive);
+            return null;
         }
     }
 

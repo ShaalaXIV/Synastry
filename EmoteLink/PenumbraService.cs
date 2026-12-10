@@ -44,8 +44,11 @@ public sealed class PenumbraService : IDisposable
     private readonly ICallGateSubscriber<Dictionary<Guid, string>> getCollections;
     private readonly ICallGateSubscriber<int, Guid?, bool, bool, (int, (Guid Id, string Name)?)> setCollectionForObject;
     private readonly ICallGateSubscriber<string, Guid, int, int> removeTemporaryMod;
+    private readonly ICallGateSubscriber<nint, int, object?> gameObjectRedrawn;
 
     public event Action<string>? ModAdded;
+    /// <summary>Penumbra finished redrawing a game object: its index.</summary>
+    public event Action<int>? ObjectRedrawn;
 
     public PenumbraService(IDalamudPluginInterface pi, IPluginLog log)
     {
@@ -84,6 +87,8 @@ public sealed class PenumbraService : IDisposable
         setCollectionForObject = pi.GetIpcSubscriber<int, Guid?, bool, bool, (int, (Guid Id, string Name)?)>(
             "Penumbra.SetCollectionForObject.V5");
         removeTemporaryMod = pi.GetIpcSubscriber<string, Guid, int, int>("Penumbra.RemoveTemporaryMod.V5");
+        gameObjectRedrawn = pi.GetIpcSubscriber<nint, int, object?>("Penumbra.GameObjectRedrawn");
+        gameObjectRedrawn.Subscribe(OnGameObjectRedrawn);
         modAdded.Subscribe(OnModAdded);
     }
 
@@ -638,7 +643,13 @@ public sealed class PenumbraService : IDisposable
 
     private void OnModAdded(string directory) => ModAdded?.Invoke(directory);
 
-    public void Dispose() => modAdded.Unsubscribe(OnModAdded);
+    private void OnGameObjectRedrawn(nint address, int objectIndex) => ObjectRedrawn?.Invoke(objectIndex);
+
+    public void Dispose()
+    {
+        modAdded.Unsubscribe(OnModAdded);
+        gameObjectRedrawn.Unsubscribe(OnGameObjectRedrawn);
+    }
 }
 
 internal sealed record PenumbraModListEntry(string Identifier, string Name, string Folder, string FullPath);

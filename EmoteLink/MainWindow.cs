@@ -697,7 +697,8 @@ public sealed partial class MainWindow : Window
         if (ImGui.IsItemClicked(ImGuiMouseButton.Right) && !selectedMods.Contains(mod.Directory))
             SelectOnly(mod.Directory, categoryId);
         var availability = AvailabilityOf(mod.Directory, isPrivate);
-        if (ImGui.IsItemHovered())
+        if (rowHovered) library.PreviewModRow((mod.Directory, mod.Name));
+        if (ImGui.IsItemHovered() && !(plugin.HoverPreviewEnabled && plugin.HoverPreview.ShowCard))
         {
             var markHovered = ImGui.IsMouseHoveringRect(start, start + new Vector2(30f * s, height));
             if (pickedBy is not null && !markHovered) ImGui.SetTooltip($"{pickedBy} picked this animation.");
@@ -785,14 +786,6 @@ public sealed partial class MainWindow : Window
             ImGui.SetTooltip("Private animations are never offered to a room or sent to anyone.");
         if (anyPrivate && ImGui.MenuItem("Make public"))
             plugin.SetModsPrivate(targets, false);
-        if (targets.Count == 1 && plugin.IsModConverted(mod.Directory))
-        {
-            ImGui.Separator();
-            if (ImGui.MenuItem("Restore the original animation files"))
-                plugin.RestoreConvertedMod(mod.Directory, mod.Name);
-            if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Undo Synastry's carrier conversion from its backup.");
-        }
         if (ImGui.BeginMenu("Move to folder"))
         {
             if (ImGui.MenuItem("Unsorted"))
@@ -1083,6 +1076,8 @@ public sealed partial class MainWindow : Window
         var freeUse = plugin.IsFreeUseEnabled;
         if (Theme.Toggle("##free-use", "Free Use Mode", ref freeUse)) plugin.SetFreeUse(freeUse);
         Tooltip("Others in the room choose your role and options. They apply to that animation only and you're readied automatically. Private animations are never used.");
+
+        DrawTogether(width);
 
         DrawMeshPicker(width);
 

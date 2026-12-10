@@ -65,6 +65,13 @@ public sealed class SettingsWindow : Window
                   "Double-tap any movement key to break free, or use the lock button or /syn unlock."
                 : "Unavailable: its game hooks couldn't be set up.");
 
+        var hoverPreview = plugin.HoverPreviewSetting;
+        if (Theme.Toggle("##hover-preview", "Preview animations when I hover them", ref hoverPreview))
+            plugin.SetHoverPreview(hoverPreview);
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Plays the hovered animation on a snapshot of you, in the game's own preview view.\n" +
+                             "Your character, your mods and your sync plugin are never touched. Needs Penumbra.");
+
         var lineUp = plugin.LineUpBeforeStartEnabled;
         if (Theme.Toggle("##line-up-before-start", "Line up with the room host before an animation starts", ref lineUp))
             plugin.SetLineUpBeforeStart(lineUp);
@@ -96,38 +103,8 @@ public sealed class SettingsWindow : Window
                 : "Turn on sit and doze anywhere first.");
         ImGui.Unindent(28f * s);
 
-        ImGui.Dummy(new Vector2(0, 6f * s));
-        var convertedCount = plugin.ConvertedAnimationCount;
-        if (convertedCount == 0) ImGui.BeginDisabled();
-        if (Theme.Outline($"Restore converted animations ({convertedCount:N0})"))
-            ImGui.OpenPopup("Restore originals###RestoreAllConvertedAnimations");
-        if (convertedCount == 0) ImGui.EndDisabled();
-        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-            ImGui.SetTooltip(convertedCount == 0
-                ? "Nothing has been converted to a carrier emote."
-                : "Put back the creator's original files for every animation Synastry moved onto a carrier emote.");
-
-        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(22f, 20f) * s);
-        if (ImGui.BeginPopupModal("Restore originals###RestoreAllConvertedAnimations",
-                ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoTitleBar))
-        {
-            Theme.Heading("Restore the originals?");
-            ImGui.PushTextWrapPos(ImGui.GetCursorPosX() + 360f * s);
-            Theme.Wrapped(
-                $"{plugin.ConvertedAnimationCount:N0} animation(s) go back to their creator's files. " +
-                "Folders, options, role names and commands stay as they are.", Theme.Soft);
-            ImGui.PopTextWrapPos();
-            ImGui.Dummy(new Vector2(0, 4f * s));
-            if (Theme.Primary("Restore all"))
-            {
-                plugin.RestoreAllConvertedAnimations();
-                ImGui.CloseCurrentPopup();
-            }
-            ImGui.SameLine();
-            if (Theme.Text("Cancel")) ImGui.CloseCurrentPopup();
-            ImGui.EndPopup();
-        }
-        ImGui.PopStyleVar();
+        Divider();
+        DrawLockedEmotes();
 
         Divider();
         Theme.Heading("Animations people send you");
@@ -174,6 +151,97 @@ public sealed class SettingsWindow : Window
 
         Divider();
         DrawAdvanced();
+    }
+
+    /// <summary>Emotes you haven't unlocked, played through the optional BypassEmote plugin, and the
+    /// one-time box for animations an older Synastry moved onto carrier emotes.</summary>
+    private void DrawLockedEmotes()
+    {
+        var s = Theme.Scale;
+        Theme.Heading("Locked emotes");
+        ImGui.SameLine();
+        Theme.Quiet("Optional");
+        var mode = plugin.BypassEmoteMode;
+        var (color, title) = mode switch
+        {
+            BypassMode.EmoteSwap => (Theme.Everyone, "BypassEmote found, using Emote Swap"),
+            BypassMode.DirectPlay => (Theme.Some, "BypassEmote found, using Direct Play"),
+            _ => (Theme.Faint, "BypassEmote isn't installed")
+        };
+        var height = ImGui.GetTextLineHeight();
+        var dot = ImGui.GetCursorScreenPos() + new Vector2(5f * s, height / 2f);
+        ImGui.GetWindowDrawList().AddCircleFilled(dot, 4f * s, ImGui.GetColorU32(color));
+        ImGui.Dummy(new Vector2(14f * s, height));
+        ImGui.SameLine(0, 0);
+        ImGui.TextColored(mode == BypassMode.Missing ? Theme.Ash : Theme.Bone, title);
+        if (mode == BypassMode.Missing)
+        {
+            Theme.Wrapped("Animations that need an emote you haven't unlocked stay locked. Everything else works " +
+                          "as usual.", Theme.Soft);
+            Theme.Wrapped("BypassEmote by Aspher0 plays emotes you haven't unlocked. Install it from its own " +
+                          "plugin repository and Synastry picks it up by itself.", Theme.Faint);
+        }
+        else
+        {
+            Theme.Wrapped("When an animation needs an emote you haven't unlocked, Synastry plays it through " +
+                          "BypassEmote. It uses your mod's animation, so it looks just the same.", Theme.Soft);
+            Theme.Wrapped(mode == BypassMode.EmoteSwap
+                ? "Emote Swap shows it to anyone your sync plugin pairs you with, like any other mod."
+                : "Direct Play only draws it on your own screen. Your room can still see it with the switch below.",
+                Theme.Ash);
+            ImGui.Dummy(new Vector2(0, 4f * s));
+            var share = plugin.ShareBypassEmotesToRoom;
+            if (Theme.Toggle("##share-bypass", "Show my BypassEmote emotes to my room", ref share))
+                plugin.SetShareBypassEmotesToRoom(share);
+            Theme.Wrapped(mode == BypassMode.DirectPlay
+                ? "Synastry passes what BypassEmote plays to your room, and their BypassEmote draws it. They need " +
+                  "BypassEmote too."
+                : "Only matters in Direct Play. Synastry passes what BypassEmote plays to your room, and their " +
+                  "BypassEmote draws it.", Theme.Faint);
+            if (mode == BypassMode.DirectPlay && share && !plugin.RelaySupportsBypassState)
+                Theme.Wrapped("The room server doesn't pass these on yet, so your room can't see them for now.",
+                    Theme.Some);
+        }
+
+        var converted = plugin.ConvertedAnimationCount;
+        if (converted == 0) return;
+        ImGui.Dummy(new Vector2(0, 8f * s));
+        // An orange box: drawn behind its contents once their size is known.
+        var draw = ImGui.GetWindowDrawList();
+        var pad = new Vector2(12f, 10f) * s;
+        var width = ImGui.GetContentRegionAvail().X;
+        var top = ImGui.GetCursorScreenPos();
+        draw.ChannelsSplit(2);
+        draw.ChannelsSetCurrent(1);
+        ImGui.SetCursorScreenPos(top + pad);
+        ImGui.BeginGroup();
+        ImGui.PushTextWrapPos(ImGui.GetCursorPosX() + width - pad.X * 2f);
+        ImGui.TextColored(Theme.Some, $"{converted:N0} animation{(converted == 1 ? "" : "s")} still on carrier emotes");
+        Theme.Wrapped("An older Synastry moved them onto emotes you own. That conversion is gone, so put the " +
+                      "creator's files back. This box goes away once they're restored.", Theme.Soft);
+        ImGui.PopTextWrapPos();
+        ImGui.Dummy(new Vector2(0, 2f * s));
+        if (Theme.Primary("Restore the originals")) plugin.RestoreAllConvertedAnimations();
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Puts back the creator's files from the backup Synastry kept, or from the mod's\n" +
+                             "download if it sits beside the mod in Penumbra's folder. Folders, options, role\n" +
+                             "names and commands stay as they are.");
+        if (plugin.RestoreProblems.Count > 0)
+        {
+            ImGui.Dummy(new Vector2(0, 4f * s));
+            ImGui.PushTextWrapPos(ImGui.GetCursorPosX() + width - pad.X * 2f);
+            foreach (var problem in plugin.RestoreProblems) Theme.Wrapped(problem, Theme.Some);
+            ImGui.PopTextWrapPos();
+        }
+        ImGui.EndGroup();
+        var bottom = ImGui.GetItemRectMax().Y + pad.Y;
+        draw.ChannelsSetCurrent(0);
+        var rounding = 4f * s;
+        draw.AddRectFilled(top, new Vector2(top.X + width, bottom), ImGui.GetColorU32(Theme.WithAlpha(Theme.Some, 0.08f)), rounding);
+        draw.AddRect(top, new Vector2(top.X + width, bottom), ImGui.GetColorU32(Theme.WithAlpha(Theme.Some, 0.6f)), rounding);
+        draw.ChannelsMerge();
+        ImGui.SetCursorScreenPos(new Vector2(top.X, bottom));
+        ImGui.Dummy(new Vector2(width, 0));
     }
 
     /// <summary>Lining up from memory, bending bones so couple animations meet, and the body setup that
@@ -224,7 +292,62 @@ public sealed class SettingsWindow : Window
             ImGui.SetTooltip("A hand hovering near your partner's thigh, hip, waist, chest or arm settles onto the skin,\n" +
                              "turns its palm to it and closes its fingers.");
         if (changed) plugin.SetBendOptions(shaft, openings, hands);
+
+        var roles = plugin.FitRolesEnabled;
+        var meet = plugin.MeetPartnerEnabled;
+        var toe = plugin.MeetToeCm;
+        var knee = plugin.MeetKneeCm;
+        var mover = plugin.MeetMover;
+        var lean = plugin.MeetLean;
+        var fitChanged = Theme.Toggle("##fit-roles", "Fit each role to the body playing it", ref roles);
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("A role carries the bone lengths of the body it was made on, so a role made on a\n" +
+                             "Highlander gives you his limbs. This swaps in your own lengths and keeps every\n" +
+                             "joint's angle, so you move like yourself. Only your room sees it.");
+        fitChanged |= Theme.Toggle("##meet-partner", "Meet your partner by bending knees and rising on toes", ref meet);
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("When bodies of different sizes leave the penis above or below the opening it was\n" +
+                             "made for, one of you bends their knees or lifts their heels, feet planted, until\n" +
+                             "it lines up. Penis aim takes whatever is left. Standing animations only.");
+
+        ImGui.Dummy(new Vector2(0, 6f * s));
+        Theme.Label("Limits for meeting");
+        if (!meet) ImGui.BeginDisabled();
+        ImGui.SetNextItemWidth(300f * s);
+        fitChanged |= ImGui.SliderFloat("##meet-toe", ref toe, 0f, 10f, "Rise on toes up to %.0f cm");
+        var fitReleased = ImGui.IsItemDeactivatedAfterEdit();
+        ImGui.SetNextItemWidth(300f * s);
+        fitChanged |= ImGui.SliderFloat("##meet-knee", ref knee, 0f, 30f, "Bend knees down to %.0f cm");
+        fitReleased |= ImGui.IsItemDeactivatedAfterEdit();
+        ImGui.SetNextItemWidth(300f * s);
+        string MoverName(Ik.MeetMover value) => value switch
+        {
+            Ik.MeetMover.Me => "Me",
+            Ik.MeetMover.Partner => "My partner",
+            Ik.MeetMover.Shared => "Half each",
+            _ => "Auto: whoever has room"
+        };
+        if (ImGui.BeginCombo("Who moves by default", MoverName(mover)))
+        {
+            foreach (var option in Enum.GetValues<Ik.MeetMover>())
+                if (ImGui.Selectable(MoverName(option), option == mover))
+                {
+                    mover = option;
+                    fitChanged = true;
+                    fitReleased = true;
+                }
+            ImGui.EndCombo();
+        }
+        fitChanged |= Theme.Toggle("##meet-lean", "Lean to stay balanced", ref lean);
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Whoever bends their knees leans forward a little, so they stay over their feet.");
+        if (!meet) ImGui.EndDisabled();
+        // Sliders save once they're let go; toggles and the list save at once.
+        if (fitChanged) plugin.SetFitOptions(roles, meet, toe, knee, mover, lean, save: !ImGui.IsAnyItemActive());
+        if (fitReleased) plugin.SaveFitOptions();
         if (!plugin.ContactIkAvailable) ImGui.EndDisabled();
+
+        DrawPlayingTogether();
 
         ImGui.Dummy(new Vector2(0, 8f * s));
         Theme.Label("Your body");
@@ -289,6 +412,52 @@ public sealed class SettingsWindow : Window
         if (ImGui.IsItemHovered()) ImGui.SetTooltip("How much your openings may widen, compared with what was measured.");
         if (tuned) plugin.SetBodyTuning(gap / 100f, grip / 100f, opening / 100f);
         if (released) plugin.ShareBodyProfile();
+    }
+
+    /// <summary>Keeping in step, one shared pace with Finish, toes and HapticSync, under Experimental.</summary>
+    private void DrawPlayingTogether()
+    {
+        var s = Theme.Scale;
+        ImGui.Dummy(new Vector2(0, 6f * s));
+        Theme.Label("Playing together");
+        Theme.Wrapped("Needs your partner's Synastry in the same room. These change timing and a few small bones, " +
+                      "never where anyone stands.", Theme.Faint);
+        var options = plugin.TogetherOptions;
+        var keep = options.KeepInStep;
+        var pace = options.SharePace;
+        var toes = options.Toes;
+        var haptics = options.Haptics;
+        var build = options.BuildSeconds;
+        var top = options.TopPace;
+        var pulses = options.Pulses;
+        var changed = Theme.Toggle("##keep-in-step", "Keep us in step without restarting", ref keep);
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Your screen eases everyone in the room toward the host's place in the loop by playing\n" +
+                             "them a little faster or slower, so nobody has to restart. Only for roles whose loops\n" +
+                             "are the same length.");
+        changed |= Theme.Toggle("##share-pace", "Share one pace, with Finish", ref pace);
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Slower and Faster in the room set the pace for everyone, and Finish builds it up\n" +
+                             "together, then holds at the animation's deepest frame.");
+        changed |= Theme.Toggle("##toe-curl", "Toes curl and feet point on deep strokes", ref toes);
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Most for whoever is receiving. Feet standing on the floor are left alone.");
+        changed |= Theme.Toggle("##haptics", "Send the stroke to HapticSync", ref haptics);
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Depth, pace and the finish, taken from this animation. Nothing leaves your computer.");
+        if (!pace) ImGui.BeginDisabled();
+        ImGui.SetNextItemWidth(260f * s);
+        changed |= ImGui.SliderFloat("Build up for##finish-build", ref build, 5f, 45f, "%.0f seconds");
+        var released = ImGui.IsItemDeactivatedAfterEdit();
+        ImGui.SetNextItemWidth(260f * s);
+        changed |= ImGui.SliderFloat("Fastest pace##finish-top", ref top, 1.1f, 2f, "%.1fx");
+        released |= ImGui.IsItemDeactivatedAfterEdit();
+        ImGui.SetNextItemWidth(260f * s);
+        changed |= ImGui.SliderInt("Pulses while holding##finish-pulses", ref pulses, 0, 12);
+        released |= ImGui.IsItemDeactivatedAfterEdit();
+        if (!pace) ImGui.EndDisabled();
+        if (changed) plugin.SetTogetherOptions(keep, pace, toes, haptics, build, top, pulses, save: !ImGui.IsAnyItemActive());
+        if (released) plugin.SaveTogetherOptions();
     }
 
     /// <summary>Your summoned minion as a stand-in partner, dressed from a Mare character file.</summary>

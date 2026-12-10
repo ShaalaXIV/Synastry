@@ -34,6 +34,8 @@ public sealed class Configuration : IPluginConfiguration
     // Penumbra mod-list organization path. Empty keeps received mods at the top level.
     public string ReceivedModFolder { get; set; } = "";
     public bool AutomaticEmoteSync { get; set; } = true;
+    /// <summary>Hovering a row in the library plays it on a snapshot of you in a preview card.</summary>
+    public bool HoverPreview { get; set; } = true;
     public bool SitDozeAnywhere { get; set; }
     // With SitDozeAnywhere on: only doze plays in place; sitting still needs real furniture.
     public bool DozeAnywhereOnly { get; set; }
@@ -69,6 +71,25 @@ public sealed class Configuration : IPluginConfiguration
     public bool BendShaft { get; set; }
     public bool BendOpenings { get; set; }
     public bool BendHands { get; set; }
+    // Experimental fitting: give a role this body's own bone lengths, and meet a partner by bending
+    // knees and rising on toes, within these limits.
+    public bool FitRoles { get; set; }
+    public bool MeetPartner { get; set; }
+    public float MeetToeCm { get; set; } = 6f;
+    public float MeetKneeCm { get; set; } = 18f;
+    public Ik.MeetMover MeetMover { get; set; } = Ik.MeetMover.Auto;
+    public bool MeetLean { get; set; } = true;
+    // Playing together (experimental): keep in step with the host, one shared pace with Finish, toes
+    // that curl on deep strokes, the stroke sent to HapticSync, and how Finish plays out.
+    public bool TogetherKeepInStep { get; set; }
+    public bool TogetherSharePace { get; set; }
+    public bool TogetherToes { get; set; }
+    public bool TogetherHaptics { get; set; }
+    public float FinishBuildSeconds { get; set; } = 15f;
+    public float FinishTopPace { get; set; } = 1.5f;
+    public int FinishPulses { get; set; } = 6;
+    // Pass what BypassEmote plays in Direct Play to your room, whose BypassEmote draws it.
+    public bool ShareBypassEmotesToRoom { get; set; } = true;
     // Set once 1.0.86 has switched the experimental features off for everyone, so a player's own
     // choice afterwards is kept.
     public bool ExperimentalFeaturesReset { get; set; }

@@ -44,16 +44,20 @@ internal sealed class BodyProfile
     /// the room sees it too. Null when they haven't changed it. Never saved with a mesh.</summary>
     public float? Speed { get; set; }
 
+    /// <summary>The pace and Finish this player last chose for playing together. Never saved with a mesh.</summary>
+    public EmoteLink.Together.SharedTogether? Together { get; set; }
+
     /// <summary>Whether this came from body setup, rather than only carrying an aim or a speed.</summary>
     [JsonIgnore]
     public bool IsMeasured => BodySignature.Length > 0 || SurfaceRadius.Count > 0 || Shaft is not null || Openings.Count > 0;
 
     /// <summary>A copy carrying <paramref name="aim"/> and <paramref name="speed"/>, for sharing.</summary>
-    public BodyProfile ForSharing(SharedAim? aim, float? speed)
+    public BodyProfile ForSharing(SharedAim? aim, float? speed, EmoteLink.Together.SharedTogether? together = null)
     {
         var copy = (BodyProfile)MemberwiseClone();
         copy.Aim = aim;
         copy.Speed = speed;
+        copy.Together = together;
         return copy;
     }
 
@@ -107,6 +111,14 @@ internal sealed class BodyProfile
         Tuning.GripStrength = Math.Clamp(float.IsFinite(Tuning.GripStrength) ? Tuning.GripStrength : 1f, 0f, 1.5f);
         Tuning.OpeningAmount = Math.Clamp(float.IsFinite(Tuning.OpeningAmount) ? Tuning.OpeningAmount : 1f, 0f, 1.5f);
         if (Speed is { } speed) Speed = float.IsFinite(speed) ? Math.Clamp(speed, -2f, 2f) : null;
+        if (Together is { } together)
+        {
+            together.Pace = Math.Clamp(together.Pace, 0, EmoteLink.Together.TogetherService.Paces.Length - 1);
+            together.Build = float.IsFinite(together.Build) ? Math.Clamp(together.Build, 3f, 60f) : 15f;
+            together.Top = float.IsFinite(together.Top) ? Math.Clamp(together.Top, 1f, 2f) : 1.5f;
+            together.Pulses = Math.Clamp(together.Pulses, 0, 20);
+            if (together.Finish is not ("build" or "again" or "off")) together.Finish = "";
+        }
         if (Aim is { } aim && (aim.Giver.Length is 0 or > 64 || aim.Receiver.Length is 0 or > 64 ||
                                aim.Opening is not ("mouth" or "vagina" or "anus")))
             Aim = null;

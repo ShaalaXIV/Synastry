@@ -21,9 +21,9 @@ internal sealed record ShaftAimReport(ShaftAim Aim, bool Engaged, float Deepest)
 /// <summary>What the player has switched on, read once per frame: the automatic bending, the aims
 /// from bone align (yours and your room's), and which of them is yours to report on.</summary>
 internal sealed record IkSettings(bool Shaft, bool Openings, bool Hands, IReadOnlyList<ShaftAim> Aims,
-    ShaftAim? Reported = null)
+    ShaftAim? Reported = null, FitSettings? Fit = null, bool Strokes = false, bool Toes = false)
 {
-    public bool Any => Shaft || Openings || Hands || Aims.Count > 0;
+    public bool Any => Shaft || Openings || Hands || Aims.Count > 0 || Fit is { Any: true } || Strokes || Toes;
 }
 
 /// <summary>
@@ -34,7 +34,7 @@ internal sealed record IkSettings(bool Shaft, bool Openings, bool Hands, IReadOn
 /// everyone sees it). Bones only ever rotate, within joint limits; a limb that can't reach stops
 /// short rather than stretching, and every effect eases in and out.
 /// </summary>
-internal sealed unsafe class ContactIkService : IDisposable
+internal sealed unsafe partial class ContactIkService : IDisposable
 {
     // The same draw hook Customize+ uses, so it also works outside GPose.
     private const string RenderSignature = "E8 ?? ?? ?? ?? 48 81 C3 ?? ?? ?? ?? BF ?? ?? ?? ?? 33 ED";
@@ -217,21 +217,31 @@ internal sealed unsafe class ContactIkService : IDisposable
         if (list.Count == 0 || !current.Any)
         {
             weights.Clear();
+            heights.Clear();
+            meetGaps.Clear();
+            strokes.Clear();
+            strokeReport = null;
             return;
         }
 
-        var views = new List<(IkActor Actor, SkeletonView View)>(list.Count);
-        foreach (var actor in list)
-        {
-            var gameObject = (GameObject*)actor.Address;
-            if (gameObject is null || gameObject->DrawObject is null) continue;
-            if (SkeletonView.Read((nint)gameObject->DrawObject, actor.Name, actor.ObjectId, Wanted) is { } view)
-                views.Add((actor, view));
-        }
+        var views = ReadViews(list);
         if (views.Count < 2)
         {
             DecayAll(deltaSeconds);
+            strokeReport = null;
             return;
+        }
+
+        // Fitting changes where bones are, so everything after it is planned from what it leaves.
+        var fit = current.Fit ?? FitSettings.Off;
+        if (fit.Roles && FitRoles(views)) views = ReadViews(list);
+        if ((fit.Meet || heights.Count > 0) && Meet(views, current, fit, deltaSeconds)) views = ReadViews(list);
+        if (views.Count < 2) return;
+        if (current.Strokes || current.Toes) MeasureStrokes(views, current);
+        else if (strokes.Count > 0 || strokeReport is not null)
+        {
+            strokes.Clear();
+            strokeReport = null;
         }
 
         // Decide everything from the untouched animation first, then write.
@@ -255,6 +265,21 @@ internal sealed unsafe class ContactIkService : IDisposable
             if (openings.TryGetValue(view.Name, out var opening))
                 Open(view, opening);
         foreach (var work in handWork) work();
+        if (current.Toes) CurlToes(views, deltaSeconds);
+    }
+
+    /// <summary>Each character's skeleton as it stands right now.</summary>
+    private static List<(IkActor Actor, SkeletonView View)> ReadViews(IReadOnlyList<IkActor> list)
+    {
+        var views = new List<(IkActor Actor, SkeletonView View)>(list.Count);
+        foreach (var actor in list)
+        {
+            var gameObject = (GameObject*)actor.Address;
+            if (gameObject is null || gameObject->DrawObject is null) continue;
+            if (SkeletonView.Read((nint)gameObject->DrawObject, actor.Name, actor.ObjectId, Wanted) is { } view)
+                views.Add((actor, view));
+        }
+        return views;
     }
 
     // ---- Shaft ----------------------------------------------------------------------------------
@@ -861,6 +886,7 @@ internal sealed unsafe class ContactIkService : IDisposable
         foreach (var group in MouthGroups) names.UnionWith(group);
         names.UnionWith(["iv_omanko", "iv_inshin_l", "iv_inshin_r", "iv_koumon", "iv_koumon_l", "iv_koumon_r", "j_ago"]);
         foreach (var (from, to, _) in Surfaces) { names.Add(from); names.Add(to); }
+        names.UnionWith(FitBones);
         foreach (var side in new[] { "l", "r" })
         {
             names.UnionWith([$"j_ude_a_{side}", $"j_ude_b_{side}", $"j_te_{side}", $"j_oya_a_{side}", $"j_oya_b_{side}"]);
